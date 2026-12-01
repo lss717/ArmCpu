@@ -23,6 +23,20 @@ extern "C" {
 volatile uint32_t armcpu_registered = 0;
 volatile uint32_t armcpu_gic_ready = 0;
 volatile uint64_t armcpu_timer_interrupts = 0;
+// H127b: the UEFI handoff dump shows GICR_ISENABLER0 = 0x240C0000 from the
+// non-secure view, i.e. PPIs 18, 19, 26 and 29 are already Group 1 NS, and
+// TWRP/Linux runs its arch_timer on INTID 19. Enable PPI 19 next to the
+// architectural 27 and report which one reaches EL1.
+volatile uint64_t armcpu_timer19_interrupts = 0;
+volatile uint64_t armcpu_timer27_interrupts = 0;
+volatile uint32_t armcpu_irq_storm_id = 0xffffffffU;
+// H127g: PPI 19 drives rtclock_intr from the very first interrupt, and if XNU
+// did not arm the next deadline (CNTV_CTL.ISTATUS still set) a 10 ms tick is
+// programmed here so the level line de-asserts and timer_call keeps running.
+// forced counts the fallback path; a small value means XNU armed it itself.
+volatile uint64_t armcpu_timer19_rtclock_count = 0;
+volatile uint64_t armcpu_timer19_forced_count = 0;
+volatile uint64_t armcpu_irq_storm_count = 0;
 volatile uint64_t armcpu_ipi_interrupts = 0;
 volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send
 volatile uint64_t armcpu_ipi_selftest_sent = 0;
@@ -93,7 +107,7 @@ public:
 OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 
 // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
-static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
+static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 19) | (1U << 27);
 
 static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
 
@@ -204,6 +218,7 @@ static uint64_t gBootAffinity = 0;
 extern "C" {
 volatile uint64_t armcpu_spi_unhandled = 0;
 volatile uint32_t armcpu_spi_unhandled_id = 0;
+volatile uint64_t armcpu_ppi_probe[13];
 }
 
 IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
@@ -369,6 +384,38 @@ void ArmCpu::enableGic (void)
   if (!secondary || !gRemoteGic) {
     write32 (redist + 0x10000, 0x100, kSgiPpiEnable);
     write32 (dist, 0, read32 (dist, 0) | 0x12U);
+    if (!secondary) {
+      // H118: cache the PPI 27 state here, where the frame is known good.
+      // Reading these registers later from another context crashed the kernel,
+      // so the runtime probe only reports this snapshot.
+      armcpu_ppi_probe[0] = *reinterpret_cast<volatile uint64_t *> (redist + 8);
+      armcpu_ppi_probe[1] = read32 (redist + 0x10000, 0x100);
+      armcpu_ppi_probe[2] = read32 (redist + 0x10000, 0x80);
+      armcpu_ppi_probe[3] = read32 (redist + 0x10000, 0x200);
+      armcpu_ppi_probe[4] = *reinterpret_cast<volatile uint8_t *> (redist + 0x10000 + 0x400 + 27);
+      // H120: is the GIC single-security-state (DS) and is this redistributor
+      // awake? Retry the Group assignment once and read it back, so a read-only
+      // group register can be told from a lost write.
+      armcpu_ppi_probe[5] = read32 (dist, 0);
+      armcpu_ppi_probe[6] = read32 (redist, 0x14);
+      armcpu_ppi_probe[9] = read32 (dist, 4);
+      /* H121: ICC_IGRPEN0_EL1 is a Group 0 register; reading it hangs the boot,
+       * like HPPIR0 did, so it is not sampled. */
+      armcpu_ppi_probe[7] = 0;
+      write32 (redist + 0x10000, 0x80, 0xffffffff);
+      armcpu_ppi_probe[8] = read32 (redist + 0x10000, 0x80);
+      // H122: prove MMIO writes land by toggling PPI 27 in ISENABLER0, then try
+      // to move only PPI 27 to Group 1. If the enable toggles but the group stays
+      // 0, the secure world owns the timer PPIs and the non-secure kernel cannot
+      // take their interrupts.
+      write32 (redist + 0x10000, 0x180, 1U << 27);
+      armcpu_ppi_probe[10] = read32 (redist + 0x10000, 0x100);
+      write32 (redist + 0x10000, 0x100, 1U << 27);
+      armcpu_ppi_probe[11] = read32 (redist + 0x10000, 0x100);
+      write32 (redist + 0x10000, 0x80, 1U << 27);
+      armcpu_ppi_probe[12] = read32 (redist + 0x10000, 0x80);
+      __asm__ volatile ("dsb sy" ::: "memory");
+    }
   }
   value = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0; dsb sy; isb" :: "r" (value) : "memory");
@@ -608,20 +655,48 @@ void ArmCpu::interrupt (void)
     uint64_t id;
     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
     armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
-    if ((id & 0xffffff) >= 1020) {
-      armcpu_irq_phase=0;
-      if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
-      if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
+    if ((id & 0xffffff) >= 1020) { armcpu_irq_phase=0;break; }
+    if (++drained > 32) {
+      // H127b: a level line with no consumer re-asserts the moment it is EOI'd
+      // and would spin here forever; mask it and let the boot continue.
+      const uint32_t sid = static_cast<uint32_t> (id & 0xffffff);
+      if (sid < 32) {
+        write32 (redist + 0x10000, 0x180, 1U << sid);
+      } else if (gDist != 0) {
+        write32 (gDist, 0x180 + (sid / 32) * 4, 1U << (sid % 32));
+      }
+      armcpu_irq_storm_id = sid;
+      armcpu_irq_storm_count = armcpu_irq_storm_count + 1;
+      __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");
       break;
     }
-    // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
-    ++drained;
-    if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
-    if ((id & 0xffffff) == 27) {
+    if(diagnosePower && drained>128)panic("ArmCpu: IRQ drain exceeds 128 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+    if (((id & 0xffffff) == 27) || ((id & 0xffffff) == 19)) {
+      if ((id & 0xffffff) == 19) {
+        armcpu_timer19_interrupts = armcpu_timer19_interrupts + 1;
+      } else {
+        armcpu_timer27_interrupts = armcpu_timer27_interrupts + 1;
+      }
       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
       armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
       armcpu_irq_phase=2;
-      rtclock_intr (0);
+      // H127g: run the clock path from the first PPI 19, then make sure the
+      // level line is actually de-asserted. XNU usually programs the next
+      // deadline itself; if ISTATUS is still set afterwards, arm a 10 ms tick
+      // so the storm cannot happen and timer_call keeps getting serviced.
+      if ((id & 0xffffff) == 19) {
+        armcpu_timer19_rtclock_count = armcpu_timer19_rtclock_count + 1;
+        rtclock_intr (0);
+        uint64_t ctl = 0;
+        __asm__ volatile ("mrs %0, cntv_ctl_el0; isb" : "=r" (ctl));
+        if ((ctl & 4ULL) != 0) {
+          const uint64_t tval = 192000ULL; // 10 ms at the 19.2 MHz counter rate
+          __asm__ volatile ("msr cntv_tval_el0, %0; isb" :: "r" (tval) : "memory");
+          armcpu_timer19_forced_count = armcpu_timer19_forced_count + 1;
+        }
+      } else {
+        rtclock_intr (0);
+      }
       armcpu_irq_phase=3;
     } else if ((id & 0xffffff) == 0) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
@@ -872,4 +947,20 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
     if (gSpi[slot].id == intid) { return gSpi[slot].count; }
   }
   return 0;
+}
+
+/*
+ * H114 diagnostic: read the boot CPU's redistributor state for the virtual timer
+ * PPI (INTID 27). The H113 sample showed CNTV_CTL=0b101 (enabled, unmasked,
+ * ISTATUS set) while no INTID 27 ever reached ArmCpu::interrupt(), so the next
+ * question is whether the PPI is enabled, Group 1, pending and prioritised on
+ * this CPU's own redistributor frame.
+ *   [0] GICR_TYPER      [1] ISENABLER0   [2] IGROUPR0
+ *   [3] ISPENDR0        [4] IPRIORITYR[27]
+ */
+extern "C" void
+armcpu_probe_ppi27 (void)
+{
+  /* H118: enableGic() cached the values at init; no runtime GIC MMIO here. */
+  __asm__ volatile ("dsb sy" ::: "memory");
 }
