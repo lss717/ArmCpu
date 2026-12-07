@@ -44,7 +44,7 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
 // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
 volatile uint32_t armcpu_gic_boot[8];
 volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
-static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 512+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
 static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
 volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
 // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
@@ -109,7 +109,15 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
 static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 19) | (1U << 27);
 
-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+/*
+ * H882: this GIC reports GICD_TYPER=0x7b04f3, so ITLinesNumber=0x13 and the
+ * implemented INTID range is 0..639. The former software IPI range
+ * 1008..1015 was therefore outside the distributor and could never arrive;
+ * that left SIGPdisabled set and made cross-CPU cpu_signal(SIGPast) fail with
+ * KERN_FAILURE. The stock msm8998/cheeseburger device tree uses no GIC SPI
+ * above 458, so use the otherwise-unassigned SPI range 512..519.
+ */
+static const uint32_t kIpiSpiBase = 512;
 
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
