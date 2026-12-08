@@ -948,6 +948,60 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   return kIOReturnSuccess;
 }
 
+/* Read-only ownership query for a caller that must distinguish its retained
+ * registration from a foreign one before retrying.  SPI records are append-only
+ * and never removed, so copying the fields under the published count is safe. */
+extern "C" int armcpu_spi_query (uint32_t intid, uintptr_t *handler,
+                                  uintptr_t *context, uint64_t *count,
+                                  uint32_t *readback)
+{
+  if (!gDist || armcpu_gic_ready == 0) return 0;
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id != intid) continue;
+    if (handler) *handler = reinterpret_cast<uintptr_t> (gSpi[slot].handler);
+    if (context) *context = reinterpret_cast<uintptr_t> (gSpi[slot].context);
+    if (count) *count = __atomic_load_n (&gSpi[slot].count, __ATOMIC_RELAXED);
+    if (readback) {
+      const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+      const unsigned cfg = 0xc00 + (intid / 16) * 4;
+      const unsigned shift = (intid % 16) * 2 + 1;
+      *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) |
+          ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+          (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+          (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (
+              gDist + 0x400 + intid)) << 8);
+    }
+    return 1;
+  }
+  return 0;
+}
+
+/* Explicitly re-enable a registration already owned by the caller.  This does
+ * not modify the id, handler, context or routing and never claims another id. */
+extern "C" IOReturn armcpu_spi_enable (uint32_t intid, bool enable,
+                                         uint32_t *readback)
+{
+  if (!gDist || armcpu_gic_ready == 0) return kIOReturnNotReady;
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id != intid) continue;
+    const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+    write32 (gDist, (enable ? 0x100 : 0x180) + word, bit);
+    if (readback) {
+      const unsigned cfg = 0xc00 + (intid / 16) * 4;
+      const unsigned shift = (intid % 16) * 2 + 1;
+      *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) |
+          ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+          (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+          (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (
+              gDist + 0x400 + intid)) << 8);
+    }
+    return kIOReturnSuccess;
+  }
+  return kIOReturnNoDevice;
+}
+
 extern "C" uint64_t armcpu_spi_count (uint32_t intid)
 {
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
